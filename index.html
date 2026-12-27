@@ -46,6 +46,13 @@ select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,va
 .qCategory{display:flex;align-items:center;gap:10px;justify-content:space-between;padding-bottom:14px}
 .qCategory select{width:auto;min-width:0;max-width:68%;font-size:16px}
 #qBudget{min-height:20px;margin:11px 0}#saveQuick{width:100%}#saveQuick:disabled{opacity:.55;cursor:default}
+.overBudget:empty{display:none}.overBudget{color:var(--red);font-weight:550;line-height:1.45}#quickWarning:not(:empty){margin:0 0 12px}
+#loans,#savedUse{border-bottom:1px solid var(--line);padding:12px 2px;width:100%;border-radius:0;font-size:14px;text-align:left;justify-content:space-between}#loans span:last-child{display:flex;align-items:center;gap:4px}
+#sources{border-top:1px solid var(--line);border-bottom:1px solid var(--line);margin:0 0 5px;font-size:14px}
+#sources summary{color:var(--gold);padding:13px 0;cursor:pointer;font-weight:600}
+#sources[open]{padding-bottom:10px}.fundInput{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:6px;margin-top:10px}
+#whoLabel,#shareNote{display:block;margin-top:10px}#shareNote{font-weight:600}#saveQuick{margin-top:7px}
+#returnForm strong{overflow-wrap:anywhere}.form .row b{text-align:right;overflow-wrap:anywhere}
 </style></head><body>
 <main>
 <header><div class="row"><svg class="emblem" viewBox="0 0 36 36" aria-hidden="true"><path d="M2 5h8l10 24 12-24h-6L16 26M5 5l12 27h4" stroke-width="1.6"/><path d="M15 5h6l-3 7z" fill="currentColor" stroke="none"/></svg><div class="brand">VitaRegola <i>Finance</i><span class="demo">DEMO</span></div></div>
@@ -55,6 +62,8 @@ select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,va
 <div class="row"><span class="kicker" id="caption"></span><button id="detail" class="icon" aria-label="Ver cálculo y editar presupuesto">···</button></div><h1 id="headline"></h1><div class="meter" id="meter"><span id="fill"></span></div><div class="row"><small id="used"></small><small id="percent"></small></div></section>
 <button id="next" hidden></button>
 <button id="later" class="row" hidden></button>
+<button id="loans" class="row" hidden></button>
+<div id="savedUse" class="row" hidden></div>
 <div class="columns"><section><h2>Gastos por categoría</h2><small id="categorySum" class="subtitle"></small><div id="categories"></div></section>
 <section><h2>Movimientos</h2><div id="list"></div></section></div>
 <footer class="row"><button id="copyLink">Copiar enlace de la demo</button><button id="reset">Reiniciar ejemplo</button></footer>
@@ -102,17 +111,43 @@ function amount(v){
  if(!/^(?:\d+|\d{1,3}(?:\.\d{3})+)(?:,\d{1,2})?$/.test(s))return 0;
  const [a,b='']=s.replaceAll('.','').split(','),c=Number(a+b.padEnd(2,'0'));return c<=99999999999?c:0
 }
-function calc(m){
+// El consumo se cuenta entero. Solo la parte sin cubrir usa el presupuesto mensual.
+const monthlyShare=t=>t.c-(t.savings||0)-(t.loan||0);
+const paidThrough=(t,m)=>Object.entries(t.returns||{}).reduce((v,[k,c])=>v+(Number(k)<=m?c:0),0);
+const openLoan=(t,m)=>txMonth(t)>m?0:(t.loan||0)-paidThrough(t,m);
+const inputMoney=c=>c?(c/100).toFixed(2).replace('.',','):'';
+function validateSources(row,previous){
+ const {savings=0,loan=0}=row;
+ if((row.pay===credit||row.type===extra)&&(savings||loan))return 'Quitá los importes de ahorros y préstamo para cambiar a crédito o ingreso.';
+ if(!Number.isSafeInteger(savings)||!Number.isSafeInteger(loan)||savings<0||loan<0)return 'Revisá los importes. Usá pesos sin signo negativo.';
+ if(savings+loan>row.c)return 'Los ahorros y el préstamo suman más que la compra.';
+ if(paidThrough(previous||{},11)>loan)return 'El préstamo no puede ser menor que lo que ya devolviste.';
+ if(previous&&paidThrough(previous,txMonth(row)-1))return 'La compra debe ser anterior o del mismo mes que la primera devolución.';
+ return ''
+}
+
+function calc(m,skip=null){
+ let savings=0,loans=0,debt=0,returned=0;
  let base=0,spent=0,instant=0,due=0,extras=0,carry=state.carry[m]||0,groups={};
  for(let i=0;i<=m;i++)if(i in state.base)base=state.base[i];
  for(const t of state.rows){
+ if(t===skip){returned+=t.returns?.[m]||0;continue}
  const j=txMonth(t);
  if(t.type===extra){if(m===j)extras+=t.c;continue}
- if(m===j){spent+=t.c;groups[t.cat]=(groups[t.cat]||0)+t.c;if(t.pay!==credit)instant+=t.c}
+ debt+=openLoan(t,m);returned+=t.returns?.[m]||0;
+ if(m===j){savings+=t.savings||0;loans+=t.loan||0;spent+=t.c;groups[t.cat]=(groups[t.cat]||0)+t.c;if(t.pay!==credit)instant+=monthlyShare(t)}
  if(t.pay===credit&&paymentMonth(t)===m)due+=t.c;
  }
- const total=base+extras+carry,used=instant+due;
- return {base,spent,instant,due,extras,carry,groups,total,used,left:total-used}
+ const total=base+extras+carry,used=instant+due+returned;
+ return {base,spent,instant,due,extras,carry,groups,total,used,savings,loans,debt,returned,left:total-used}
+}
+function spendingNotice(row,original=null){
+ if(!row.c||!row.date||!row.pay||row.type===extra)return '';
+ const m=paymentMonth(row);
+ if(m>=months.length)return '';
+ const x=calc(m,original),gap=monthlyShare(row)-x.left;
+ if(!x.total||gap<=0||!monthlyShare(row))return '';
+ return 'Te pasás del presupuesto de '+names[m].toLowerCase()+' por '+money(gap)+'. Podés guardar igual.';
 }
 function notifyUser(text){$('notice').textContent=text;clearTimeout(clock);clock=setTimeout(()=>$('notice').textContent='',3600)}
 function openSheet(title,html){$('heading').textContent=title;$('content').innerHTML=html;if(!$('sheet').open)$('sheet').showModal()}
@@ -124,7 +159,7 @@ function draw(){
  let m=state.view,x=calc(m),y=calc(m+1);
  document.body.classList.toggle('dark',state.dark);$('theme').innerHTML=icon(state.dark?'sun':'moon');$('theme').setAttribute('aria-label',state.dark?'Modo claro':'Modo oscuro');
  $('month').textContent=months[m];$('back').disabled=m===0;$('forward').disabled=m>=11;
- $('caption').textContent=!x.total?'Consumos de '+names[m]:x.left<0?'Faltan en '+names[m]:(m>state.current?'Proyección de ':m===state.current?'Te queda de ':'Margen de ')+names[m];
+ $('caption').textContent=!x.total?'Consumos de '+names[m]:x.left<0?'Exceso de presupuesto en '+names[m]:(m>state.current?'Proyección de ':m===state.current?'Te queda de ':'Margen de ')+names[m];
  $('headline').textContent=money(x.total?Math.abs(x.left):x.spent);
  $('meter').hidden=!x.total;$('fill').style.width=Math.min(100,x.used/(x.total||1)*100)+'%';
  $('used').textContent=x.total?money(x.used)+' usados de '+money(x.total):x.due?money(x.due)+' comprometidos':'Sin presupuesto mensual';
@@ -134,11 +169,14 @@ function draw(){
  const later=m+2<months.length?cardRows(m+2).filter(t=>txMonth(t)===m).reduce((sum,t)=>sum+t.c,0):0;
  $('later').hidden=state.show==='never'||!later;
  $('later').innerHTML=later?'<span>Crédito para '+names[m+2].toLowerCase()+'</span><span>'+money(later)+icon('next')+'</span>':'';
+ $('loans').hidden=!state.rows.some(t=>t.loan&&txMonth(t)<=m);
+ $('loans').innerHTML='<span>Préstamos pendientes'+(x.returned?'<small>Devuelto este mes '+money(x.returned)+'</small>':'')+'</span><span>'+money(x.debt)+icon('next')+'</span>';
+ $('savedUse').hidden=!x.savings;$('savedUse').innerHTML='<span>Ahorros usados este mes</span><b>'+money(x.savings)+'</b>';
  $('categorySum').textContent=money(x.spent)+' en consumos de '+names[m].toLowerCase();
  const items=Object.entries(x.groups).sort((a,b)=>b[1]-a[1]);
  $('categories').innerHTML=x.spent?'<div class="bars">'+items.map(([cat,n])=>'<i style="flex:'+n+';background:'+colors[cat]+'"></i>').join('')+'</div>'+items.map(([cat,n])=>'<div class="row stat"><span><i style="background:'+colors[cat]+'"></i>'+cat+'</span><b>'+money(n)+'</b></div>').join(''):'<div class="empty">Todavía no cargaste gastos este mes.</div>';
  const rows=state.rows.map((t,i)=>({...t,i})).filter(t=>txMonth(t)===m).sort((a,b)=>b.date.localeCompare(a.date));
- $('list').innerHTML=(x.due?'<button id="dueRow" class="tx"><span class="badge">'+icon('Otros')+'</span><span class="copy"><strong>Tarjeta de crédito</strong><small>Ya descontado · Ver compras</small></span><span class="amount">'+money(x.due)+'</span></button>':'')+rows.map(t=>'<button class="tx" data-edit="'+t.i+'"><span class="badge">'+icon(t.cat)+'</span><span class="copy"><strong>'+escapeText(t.title)+'</strong><small>'+Number(t.date.slice(-2))+' '+names[m].slice(0,3).toLowerCase()+' · '+(t.pay===credit?'Crédito · Se paga en '+names[paymentMonth(t)].toLowerCase():t.pay)+'</small></span><span class="amount '+(t.type===extra?'green':'')+'">'+(t.type===extra?'+ ':'')+money(t.c)+'</span></button>').join('')+(!rows.length&&!x.due?'<div class="empty">Tus movimientos van a aparecer acá.</div>':'');
+ $('list').innerHTML=(x.due?'<button id="dueRow" class="tx"><span class="badge">'+icon('Otros')+'</span><span class="copy"><strong>Tarjeta de crédito</strong><small>Ya descontado · Ver compras</small></span><span class="amount">'+money(x.due)+'</span></button>':'')+rows.map(t=>'<button class="tx" data-edit="'+t.i+'"><span class="badge">'+icon(t.cat)+'</span><span class="copy"><strong>'+escapeText(t.title)+'</strong><small>'+Number(t.date.slice(-2))+' '+names[m].slice(0,3).toLowerCase()+' · '+(t.pay===credit?'Crédito · Se paga en '+names[paymentMonth(t)].toLowerCase():t.pay)+(t.savings?' · Ahorros':'')+(t.loan?' · Préstamo':'')+'</small></span><span class="amount '+(t.type===extra?'green':'')+'">'+(t.type===extra?'+ ':'')+money(t.c)+'</span></button>').join('')+(!rows.length&&!x.due?'<div class="empty">Tus movimientos van a aparecer acá.</div>':'');
  $('closeMonth').textContent=state.view===state.current?'Cerrar '+names[state.current].toLowerCase():'Volver a '+names[state.current].toLowerCase();
  $('closeMonth').disabled=state.view===state.current&&state.current===11;
 }
@@ -205,11 +243,12 @@ function parseExpense(raw,m){
   .replace(/\b(\d+) lucas? (\d{3})\b/gi,'$1$2')
   .replace(/\bmil\b(?!\s*(?:pesos)?\s*\d)/gi,(v,i,all)=>/\d\s*$/.test(all.slice(0,i))?v:'1000');
  if(/[-−]\s*\$?\s*\d|\d\s*%|(?:\d|mil|lucas?|palos?|millones)\s+(?:y\s+(?:media|medio|pico)|coma|con\s+centavos)/i.test(body))return fail('Escribí el monto exacto en pesos.');
- const hits=[...body.matchAll(/(?:\$\s*)?\d+(?:(?:[.,]\d+)|(?: \d{3}\b))*(?:\s*(?:mil(?:l[oó]n|lones)?|lucas?|palos?|k)\b)?(?:\s*(?:pesos?|ars)\b)?/gi)];
+ const hits=[...body.matchAll(/(?:\$\s*)?\d+(?:(?:[.,]\d+)|(?: \d{3}\b))*(?:\s*(?:mil(?:l[oó]n|lones)?|lucas?|palos?|k|m)\b)?(?:\s*(?:pesos?|ars)\b)?/gi)];
  if(hits.length!==1)return fail(hits.length?'Encontré varios importes. Cargá un gasto por vez.':'Agregá el monto, por ejemplo «25 lucas».');
- const token=hits[0][0],unit=simpleText(token).match(/mil(?:lon|lones)?|lucas?|palos?|k/);
- const scale=unit?/palo|millon/.test(unit[0])?1000000:1000:1;
+ const token=hits[0][0],unit=simpleText(token).match(/mil(?:lon|lones)?|lucas?|palos?|k|m/);
+ const scale=unit?/palo|millon|^m$/.test(unit[0])?1000000:1000:1;
  let n=token.replace(/[^\d.,]/g,'');
+ if(unit?.[0]==='m'&&!/^\d+(?:[.,]\d{1,2})?$/.test(n))return fail('Para evitar confusiones, escribí el importe completo en pesos.');
  if(/^\d{1,3}(,\d{3})+\.\d{1,2}$/.test(n))n=n.replaceAll(',','').replace('.',',');
  else if(/^\d+\.\d{1,2}$/.test(n))n=n.replace('.',',');
  const c=amount(n)*scale;
@@ -224,6 +263,76 @@ function parseExpense(raw,m){
  title=title?title[0].toUpperCase()+title.slice(1,48):'Gasto';
  if(/\b(?:lucas?|mil|palos?|mill[oó]n|millones)\b/i.test(title))return fail('No pude separar el importe. Probá con el monto en números.');
  return {title,c,ambiguous,pay:detected[0]||'',cat:categoryFor(title),date,type:'Gasto único'}
+}
+
+function sourceFields(){
+ return '<details id="sources"><summary>Ahorros o préstamo</summary>'+
+ '<small>Si usaste otra fuente, indicá cuánto. El resto sale del presupuesto del mes.</small>'+
+ '<div class="fundInput"><label>Ahorros usados<input id="fromSavings" inputmode="decimal" placeholder="0"></label><button type="button" id="savingsRest" aria-label="Cubrir el resto con ahorros">Usar resto</button></div>'+
+ '<div class="fundInput"><label>Monto prestado<input id="fromLoan" inputmode="decimal" placeholder="0"></label><button type="button" id="loanRest" aria-label="Cubrir el resto con préstamo">Usar resto</button></div>'+
+ '<label id="whoLabel" hidden>¿A quién le debés? (opcional)<input id="who" maxlength="36" autocomplete="off" placeholder="Nombre o entidad"></label>'+
+ '<small id="shareNote" aria-live="polite"></small></details>'
+}
+function connectSources(original,update){
+ const panel=$('sources'),a=$('fromSavings'),p=$('fromLoan'),who=$('who');
+ a.value=inputMoney(original?.savings);p.value=inputMoney(original?.loan);who.value=original?.lender||'';
+ panel.open=!!(a.value||p.value);
+ const read=v=>!v.trim()||/^0+(?:,0{1,2})?$/.test(v.trim())?0:amount(v)||NaN;
+ let price=0;
+ function preview(row){
+  price=row.c;
+  panel.hidden=!row.pay||row.type===extra||row.pay===credit;
+  const savings=read(a.value),loan=read(p.value);
+  if(panel.hidden&&(savings||loan||isNaN(savings+loan))){
+   panel.hidden=false;panel.open=true;
+  }
+  $('whoLabel').hidden=!(loan>0);
+  $('savingsRest').textContent=loan?'Usar resto':'Todo';$('loanRest').textContent=savings?'Usar resto':'Todo';
+  const info={...row,savings,loan};
+  const problem=validateSources(info,original);
+  $('shareNote').textContent=problem||'Del presupuesto del mes · '+money(monthlyShare(info))+(loan?' · Deuda pendiente '+money(loan-paidThrough(original||{},11)):'');
+  $('shareNote').classList.toggle('danger',!!problem);
+  if(problem)return problem;
+  if(savings)row.savings=savings;
+  if(loan){row.loan=loan;row.lender=who.value.trim();if(original?.returns)row.returns=original.returns}
+  return ''
+ }
+ function rest(to,other){to.value=inputMoney(Math.max(0,price-(amount(other.value)||0)));update()}
+ $('savingsRest').onclick=()=>rest(a,p);$('loanRest').onclick=()=>rest(p,a);
+ a.oninput=p.oninput=who.oninput=update;
+ return {preview,reset(){a.value=p.value=who.value='';panel.open=false}}
+}
+function loansView(){
+ const m=state.view;
+ const rows=state.rows.map((t,i)=>({t,i})).filter(({t})=>t.loan&&txMonth(t)<=m);
+ openSheet('Préstamos · '+names[m].toLowerCase(),'<div class="form">'+line('Pendiente al cierre del mes',calc(m).debt)+
+ rows.map(({t,i})=>'<button class="tx" data-loan="'+i+'"><span class="copy"><strong>'+escapeText(t.lender||t.title)+'</strong><small>'+escapeText(t.lender?t.title+' · ':'')+'Devuelto este mes '+money(t.returns?.[m]||0)+'</small></span><span class="amount">'+(openLoan(t,m)?money(openLoan(t,m)):'Saldado')+'</span>'+icon('next')+'</button>').join('')+
+ '<small>Elegí un préstamo para anotar cuánto devolviste en '+names[m].toLowerCase()+'. La devolución usa presupuesto y reduce la deuda. No vuelve a sumar la compra.</small></div>');
+ $('content').querySelectorAll('[data-loan]').forEach(b=>b.onclick=()=>editReturn(+b.dataset.loan))
+}
+function editReturn(i){
+ const t=state.rows[i],m=state.view,paid=t.returns?.[m]||0,max=t.loan-paidThrough(t,11)+paid;
+ openSheet('Devolución · '+names[m].toLowerCase(),'<form id="returnForm" class="form"><strong>'+escapeText(t.lender||t.title)+'</strong>'+
+ line('Préstamo original',t.loan)+line('Pendiente al iniciar el mes',openLoan(t,m-1)+(txMonth(t)===m?t.loan:0))+
+ '<label>Total devuelto en '+names[m].toLowerCase()+'<input inputmode="decimal" id="returned" required placeholder="0" value="'+inputMoney(paid)+'"></label>'+
+ '<small>Si ya pagaste una parte este mes, incluí esa parte en el total. Para corregirlo a cero, escribí 0.</small>'+
+ '<button type="button" id="fullReturn">Aplicar '+money(max)+'</button><small id="returnInfo" role="status"></small><button class="mainbtn">Guardar devolución</button><button type="button" id="allLoans">Volver a préstamos</button></form>');
+ function check(){
+  const raw=$('returned').value.trim(),value=/^0+(?:,0{1,2})?$/.test(raw)?0:amount(raw)||NaN;
+  const msg=$('returnInfo'),x=calc(m),left=x.left+paid-value;
+  const error=!Number.isFinite(value)?'Escribí un monto en pesos.':value>max?'Podés registrar hasta '+money(max)+' considerando las demás devoluciones.':'';
+  msg.textContent=error||'Pendiente al cierre '+money(openLoan(t,m)+paid-value)+(x.total?' · '+(left<0?'Exceso de presupuesto ':'Margen ')+money(Math.abs(left)):'');
+  msg.classList.toggle('danger',!!error||(x.total>0&&left<0));return error?null:value
+ }
+ $('allLoans').onclick=loansView;
+ $('returned').oninput=check;
+ $('fullReturn').onclick=()=>{$('returned').value=inputMoney(max)||'0';check()};
+ $('returnForm').onsubmit=e=>{
+  e.preventDefault();const value=check();if(value===null)return;
+  t.returns=t.returns||{};if(value)t.returns[m]=value;else delete t.returns[m];
+  done('Devolución actualizada.')
+ }
+ if(paid)check()
 }
 
 function saveMovement(row,i=-1){
@@ -246,15 +355,21 @@ function quickEntry(draft=''){
  '<div class="row"><span id="qTitle"></span><button id="adjustQuick">Editar</button></div>'+
  '<label class="qCategory">Categoría<select id="qCat">'+Object.keys(colors).map(c=>'<option>'+c+'</option>').join('')+'</select></label>'+
  '<fieldset><legend>¿Cómo pagaste?</legend><div class="choices">'+methods.map(p=>'<label><input name="quickPay" type="radio" value="'+p+'">'+p+'</label>').join('')+'</div></fieldset>'+
- '<small id="qBudget" aria-live="polite"></small><button class="mainbtn" id="saveQuick">Guardar gasto</button></div></div>');
- const field=$('phrase'),note=$('voiceNote'),mic=$('speak'),payButtons=[...$('review').querySelectorAll('input')];
+ '<small id="qBudget" aria-live="polite"></small><small class="overBudget" role="status" id="quickWarning"></small>'+sourceFields()+'<button class="mainbtn" id="saveQuick">Guardar gasto</button></div></div>');
+ const field=$('phrase'),note=$('voiceNote'),mic=$('speak'),payButtons=[...$('review').querySelectorAll('input[name=quickPay]')];
  let data=null,chosenPay='',chosenAmount=0,listener=null;
  const fallback='Podés escribir o usar el micrófono del teclado.';
  note.textContent=speech?'El navegador puede enviar el audio a su servicio de dictado.':fallback;
+ const source=connectSources(null,budget);
  function budget(){
+  if(!data)return;
+  delete data.loan;delete data.savings;delete data.lender;
+  const issue=source.preview(data);
   const target=paymentMonth(data),ok=target<months.length;
   $('qBudget').textContent=!data.pay?'Elegí cómo pagaste para guardar.':!ok?'Ese pago queda fuera de la demo. Usá Editar para revisar la fecha.':'Se descuenta de '+names[target].toLowerCase()+(data.pay===credit?' · Cierre el '+closingDay(txMonth(data)):'')+'.';
-  $('saveQuick').disabled=!data.pay||!ok||!!listener
+  if(data.savings||data.loan)$('qBudget').textContent='Del presupuesto del mes · '+money(monthlyShare(data));
+  $('quickWarning').textContent=issue||spendingNotice(data);
+  $('saveQuick').disabled=!data.pay||!ok||!!listener||!!issue
  }
  function render(){
   const raw=field.value.trim(),result=parseExpense(raw,state.view);
@@ -286,7 +401,7 @@ function quickEntry(draft=''){
  for(const b of $('examples').querySelectorAll('button'))b.onclick=()=>{field.value=b.textContent;updateText()};
  for(const radio of payButtons)radio.onchange=()=>{if(data){chosenPay=data.pay=radio.value;budget()}};
  $('qCat').onchange=()=>{if(data)data.cat=$('qCat').value};
- $('saveQuick').onclick=()=>{if(data?.pay&&!listener&&paymentMonth(data)<months.length)saveMovement(data)};
+ $('saveQuick').onclick=()=>{if(!$('saveQuick').disabled&&data?.pay&&!listener&&paymentMonth(data)<months.length)saveMovement(data)};
  function stop(){
   const previous=listener;listener=null;
   if(previous)try{previous.abort()}catch{}
@@ -308,7 +423,7 @@ function quickEntry(draft=''){
    r.onresult=event=>{
     if(r!==listener||!$('sheet').open)return;
     const transcript=event.results[0][0].transcript;
-    field.value=transcript.trim();chosenPay='';chosenAmount=0;
+    field.value=transcript.trim();chosenPay='';chosenAmount=0;source.reset();
     finishVoice('Revisá lo que entendió el dictado.')
    };
    r.onerror=()=>{if(r===listener)finishVoice('No se pudo dictar. '+fallback)};
@@ -323,7 +438,7 @@ function quickEntry(draft=''){
 function edit(i=-1,prefill=null,draft=''){
  const m=state.view,t=state.rows[i],date=t?.date||prefill?.date||defaultDate(m);
  let opts=(arr,v)=>arr.map(o=>'<option '+(v===o?'selected':'')+'>'+o+'</option>').join('');
- openSheet(t?'Editar movimiento':'Nuevo movimiento',(t?'':modeTabs(false))+'<form class="form" id="editForm"><label>Monto en pesos<input autocomplete="off" id="value" inputmode="decimal" placeholder="0,00" required value="'+(t?(t.c/100).toFixed(2).replace('.',','):'')+'"></label><label>Detalle<input required id="concept" maxlength="48" placeholder="Ej. Supermercado" value="'+(t?escapeText(t.title):'')+'"></label><div class="pair"><label>Fecha<input id="when" type="date" required min="2026-12-01" max="2027-11-30" value="'+date+'"></label><label>Tipo<select id="type">'+opts(['Gasto único','Gasto fijo','Membresía',extra],t?.type)+'</select></label></div><fieldset><legend id="method"></legend><div class="choices">'+['Efectivo','Dinero en cuenta',credit].map((p,k)=>'<label id="p'+k+'"><input type="radio" name="pay" required value="'+p+'" '+(t?.pay===p?'checked':'')+'>'+p+'</label>').join('')+'</div></fieldset><label id="cycle" hidden>Mes de pago<select id="payment"></select><small id="closingNote"></small></label><label id="catLabel">Categoría<select id="cat">'+opts(['Sugerir por detalle',...Object.keys(colors)],t?.cat)+'</select></label><small id="hint"></small><p class="danger" role="alert" id="error"></p><button class="mainbtn">Guardar movimiento</button>'+(t?'<button type="button" class="danger" id="remove">Eliminar movimiento</button>':'')+'</form>');
+ openSheet(t?'Editar movimiento':'Nuevo movimiento',(t?'':modeTabs(false))+'<form class="form" id="editForm"><label>Monto en pesos<input autocomplete="off" id="value" inputmode="decimal" placeholder="0,00" required value="'+(t?(t.c/100).toFixed(2).replace('.',','):'')+'"></label><label>Detalle<input required id="concept" maxlength="48" placeholder="Ej. Supermercado" value="'+(t?escapeText(t.title):'')+'"></label><div class="pair"><label>Fecha<input id="when" type="date" required min="2026-12-01" max="2027-11-30" value="'+date+'"></label><label>Tipo<select id="type">'+opts(['Gasto único','Gasto fijo','Membresía',extra],t?.type)+'</select></label></div><fieldset><legend id="method"></legend><div class="choices">'+['Efectivo','Dinero en cuenta',credit].map((p,k)=>'<label id="p'+k+'"><input type="radio" name="pay" required value="'+p+'" '+(t?.pay===p?'checked':'')+'>'+p+'</label>').join('')+'</div></fieldset><label id="cycle" hidden>Mes de pago<select id="payment"></select><small id="closingNote"></small></label><label id="catLabel">Categoría<select id="cat">'+opts(['Sugerir por detalle',...Object.keys(colors)],t?.cat)+'</select></label><small id="hint"></small><small class="overBudget" id="manualWarning" role="status"></small>'+sourceFields()+'<p class="danger" role="alert" id="error"></p><button class="mainbtn">Guardar movimiento</button>'+(t?'<button type="button" class="danger" id="remove">Eliminar movimiento</button>':'')+'</form>');
  const form=$('editForm');
  if(!t){
   $('fastTab').onclick=()=>quickEntry(draft);
@@ -362,8 +477,16 @@ function edit(i=-1,prefill=null,draft=''){
  $('hint').textContent=d?(isExtra?'Se suma solo a ':'Se descuenta de ')+names[k].toLowerCase()+'.':'';
  if(isCard&&d&&(manual??suggestedMonth(d))>=months.length)$('error').textContent='La demo llega hasta noviembre de 2027. Ese pago queda fuera del período.';
  }
- form.onchange=sync;sync();
- if(t)$('remove').onclick=()=>{state.rows.splice(i,1);done('Movimiento eliminado.')};
+ const source=connectSources(t||prefill,updateWarning);
+ function updateWarning(){
+  const trial={date:$('when').value,pay:form.elements.pay.value,type:$('type').value,payment:manual,c:amount($('value').value)};
+  const issue=source.preview(trial);if(!trial.pay||trial.pay!==credit)$('error').textContent='';
+  $('manualWarning').textContent=issue||spendingNotice(trial,t);
+  if(!issue&&(trial.loan||trial.savings))$('hint').textContent='Del presupuesto del mes · '+money(monthlyShare(trial));
+  else if(trial.pay!==credit&&trial.type!==extra&&trial.date)$('hint').textContent='Se descuenta de '+names[txMonth(trial)].toLowerCase()+'.';
+ }
+ form.onchange=()=>{sync();updateWarning()};$('value').oninput=updateWarning;form.onchange();
+ if(t)$('remove').onclick=()=>{if(paidThrough(t,11))return $('error').textContent='Corregí las devoluciones a cero antes de eliminar esta compra.';state.rows.splice(i,1);done('Movimiento eliminado.')};
  form.onsubmit=e=>{
  e.preventDefault();
  const c=amount($('value').value),title=$('concept').value.trim(),type=$('type').value,date=$('when').value,pay=form.elements.pay.value;
@@ -374,13 +497,14 @@ function edit(i=-1,prefill=null,draft=''){
  else if(cat==='Sugerir por detalle')cat=categoryFor(title);
  const row={c,title,type,date,pay,cat};
  if(pay===credit&&manual!==undefined)row.payment=manual;
+ const issue=source.preview(row);if(issue){$('sources').open=true;return $('error').textContent=issue}
  saveMovement(row,i);
  }
 }
 const line=(label,n)=>'<div class="row"><span>'+label+'</span><b>'+money(n)+'</b></div>';
 function details(){
  const m=state.view,x=calc(m);
- openSheet('Presupuesto de '+names[m].toLowerCase(),'<div class="form">'+line('Base mensual',x.base)+line('Extras del mes',x.extras)+line('Sobrante incorporado',x.carry)+line('Efectivo y cuenta',-x.instant)+line('Crédito de meses anteriores',-x.due)+(x.total?'<div class="total">'+line('Margen del mes',x.left)+'</div>':'')+'<small>El margen indica cuánto queda del presupuesto. El saldo bancario puede ser diferente.</small><button class="mainbtn" id="adjust">Editar base mensual</button><button id="plusExtra">Sumar ingreso extra</button></div>');
+ openSheet('Presupuesto de '+names[m].toLowerCase(),'<div class="form">'+line('Base mensual',x.base)+line('Extras del mes',x.extras)+line('Sobrante incorporado',x.carry)+line('Compras con plata del mes',-x.instant)+line('Crédito de meses anteriores',-x.due)+(x.returned?line('Devoluciones de préstamos',-x.returned):'')+(x.total?'<div class="total">'+line('Margen del mes',x.left)+'</div>':'')+(x.savings||x.loans?'<small>Compras cubiertas por fuera del presupuesto</small>'+(x.savings?line('Con ahorros',x.savings):'')+(x.loans?line('Con préstamos',x.loans):''):'')+'<small>El margen indica cuánto queda del presupuesto. El saldo bancario puede ser diferente.</small><button class="mainbtn" id="adjust">Editar base mensual</button><button id="plusExtra">Sumar ingreso extra</button></div>');
  $('adjust').onclick=()=>settings(true);$('plusExtra').onclick=()=>{edit();$('type').value=extra;$('editForm').onchange()};
 }
 function settings(onlyBase=false){
@@ -419,6 +543,7 @@ $('add').onclick=()=>new URLSearchParams(location.search).get('modo')==='manual'
 $('theme').onclick=()=>{state.dark=!state.dark;draw()};
 $('list').onclick=e=>{const b=e.target.closest('button');if(!b)return;if(b.id==='dueRow')showStatement();else edit(+b.dataset.edit)};
 $('reset').onclick=()=>{state=initial();done('Ejemplo reiniciado.')};
+$('loans').onclick=loansView;
 $('later').onclick=()=>go(state.view+2);
 $('closeMonth').onclick=rollover;$('next').onclick=$('forward').onclick=()=>go(Math.min(11,state.view+1));$('back').onclick=()=>go(Math.max(0,state.view-1));
 draw()
